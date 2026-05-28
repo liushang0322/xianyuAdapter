@@ -1,0 +1,53 @@
+services:
+  app:
+    build: .
+    container_name: xianyu-app
+    restart: unless-stopped
+    environment:
+      - XIANYU_AUTO_DB=/app/data/xianyu_auto.db
+      - XIANYU_AUTO_SECRET=${XIANYU_AUTO_SECRET:-change-me-to-a-random-string}
+      - XIANYU_AUTO_ADAPTER=local
+      - XIANYU_SCHEDULER_ENABLED=true
+      - XIANYU_SCHEDULER_TICK_SECONDS=30
+      - XIANYU_WEBHOOK_DISPATCH_ENABLED=false
+      - XIANYU_PUBLIC_BASE_URL=https://xianyu.lshang.top
+    volumes:
+      - xianyu-data:/app/data
+      - xianyu-backups:/app/backups
+    networks:
+      - xianyu-net
+
+  nginx:
+    image: nginx:alpine
+    container_name: xianyu-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/xianyu.lshang.top.conf:/etc/nginx/conf.d/ssl.conf:ro
+      - certbot-conf:/etc/letsencrypt:ro
+      - certbot-www:/var/www/certbot:ro
+    depends_on:
+      - app
+    networks:
+      - xianyu-net
+
+  certbot:
+    image: certbot/certbot
+    container_name: xianyu-certbot
+    volumes:
+      - certbot-conf:/etc/letsencrypt
+      - certbot-www:/var/www/certbot
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done'"
+
+volumes:
+  xianyu-data:
+  xianyu-backups:
+  certbot-conf:
+  certbot-www:
+
+networks:
+  xianyu-net:
+    driver: bridge
