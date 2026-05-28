@@ -8,6 +8,7 @@ from app.services import (
     CardService,
     ChatService,
     DeliveryService,
+    MerchantService,
     OpenService,
     OrderService,
     ProductService,
@@ -36,6 +37,7 @@ def services(request: Request):
         "products": ProductService(db, settings, adapter),
         "cards": CardService(db, settings, adapter),
         "delivery": DeliveryService(db, settings, adapter),
+        "merchant": MerchantService(db, settings, adapter),
         "orders": OrderService(db, settings, adapter),
         "replies": ReplyService(db, settings, adapter),
         "open": OpenService(db, settings, adapter),
@@ -62,6 +64,41 @@ async def require_open_auth(
 @router.post("/accounts")
 def create_account(payload: Dict[str, Any] = Body(...), svc=Depends(services)):
     return ok(svc["accounts"].create(payload))
+
+
+@router.get("/merchant/summary")
+def merchant_summary(svc=Depends(services)):
+    return ok(svc["merchant"].operations_summary())
+
+
+@router.get("/merchant/pending")
+def merchant_pending(svc=Depends(services)):
+    return ok(svc["merchant"].pending_work())
+
+
+@router.post("/merchant/account/setup")
+def merchant_account_setup(payload: Dict[str, Any] = Body(...), svc=Depends(services)):
+    return ok(svc["merchant"].ensure_account(payload))
+
+
+@router.post("/merchant/defaults/setup")
+def merchant_defaults_setup(payload: Dict[str, Any] = Body(default={}), svc=Depends(services)):
+    return ok(svc["merchant"].setup_defaults(payload))
+
+
+@router.post("/merchant/products/auto-delivery")
+async def merchant_create_auto_delivery_product(payload: Dict[str, Any] = Body(...), svc=Depends(services)):
+    return ok(await svc["merchant"].create_auto_delivery_product(payload))
+
+
+@router.post("/merchant/inventory/import")
+def merchant_import_inventory(payload: Dict[str, Any] = Body(...), svc=Depends(services)):
+    return ok(svc["merchant"].import_inventory(payload))
+
+
+@router.post("/merchant/orders/test-paid")
+def merchant_test_paid_order(payload: Dict[str, Any] = Body(...), svc=Depends(services)):
+    return ok(svc["merchant"].test_paid_order(payload))
 
 
 @router.get("/accounts")

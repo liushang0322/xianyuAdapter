@@ -7,7 +7,7 @@ from app.adapters.xianyu import LocalXianyuAdapter
 from app.core.config import Settings
 from app.core.database import Database
 from app.scheduler import BackgroundScheduler
-from app.services import AccountService, CardService, ChatService, DeliveryService, OpenService, OrderService, ProductService, ReplyService, StatsService, SystemService, WarehouseService
+from app.services import AccountService, CardService, ChatService, DeliveryService, MerchantService, OpenService, OrderService, ProductService, ReplyService, StatsService, SystemService, WarehouseService
 from app.webhooks import WebhookDispatcher, canonical_json, sign_webhook
 from app.core.security import sign_payload
 
@@ -30,6 +30,7 @@ class ServiceFlowTest(unittest.TestCase):
         self.system = SystemService(self.db, self.settings, self.adapter)
         self.open = OpenService(self.db, self.settings, self.adapter)
         self.warehouse = WarehouseService(self.db, self.settings, self.adapter)
+        self.merchant = MerchantService(self.db, self.settings, self.adapter)
 
     def tearDown(self):
         if os.path.exists(self.path):
@@ -257,6 +258,45 @@ class ServiceFlowTest(unittest.TestCase):
         record = self.warehouse.create_record({"source_id": source["id"], "kind_id": kind["id"], "record_type": "purchase", "quantity": 10, "amount": 99.5, "payload": {"po": "P-1"}})
         self.assertEqual(record["quantity"], 10)
         self.assertEqual(self.warehouse.list_records(kind_id=kind["id"])[0]["payload"]["po"], "P-1")
+
+    def test_merchant_auto_delivery_product_workflow(self):
+        account = self.merchant.ensure_account({"name": "store", "cookie": "cookie-value"})
+        created = asyncio.run(self.merchant.create_auto_delivery_product({
+            "account_id": account["id"],
+            "title": "视频会员月卡",
+            "price": 19.9,
+            "sku_name": "月卡",
+            "cards": ["CARD-A", "CARD-B"],
+            "delivery_message": "订单 {order_id} 卡密：{card_1}",
+        }))
+        self.assertEqual(created["card_import"]["imported"], 2)
+        result = self.merchant.test_paid_order({
+            "account_id": account["id"],
+            "product_id": created["product"]["id"],
+            "sku_id": created["sku"]["id"],
+            "remote_order_id": "MERCHANT-1",
+        })
+        self.assertEqual(result["delivery_task"]["status"], "delivered")
+        self.assertIn("CARD-A", result["messages"][-1]["content"])
+        pending = self.merchant.pending_work()
+        self.assertEqual(pending["manual_delivery_tasks"], [])
+
+    def test_merchant_defaults_and_inventory_import(self):
+        defaults = self.merchant.setup_defaults({
+            "default_reply": "您好，正在为您处理",
+            "reply_rules": [{"name": "库存", "keywords": ["有货"], "reply_content": "有货，可以下单"}],
+            "create_jobs": True,
+        })
+        self.assertEqual(len(defaults["reply_rules"]), 1)
+        self.assertGreaterEqual(len(defaults["jobs"]), 3)
+        imported = self.merchant.import_inventory({
+            "card_kind_name": "补货卡密",
+            "source_name": "供应商A",
+            "cards": ["X-1", "X-2", "X-1"],
+            "amount": 10,
+        })
+        self.assertEqual(imported["import"]["imported"], 2)
+        self.assertEqual(imported["stock"]["unused"], 2)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ This project is API-first. The UI, local scripts, and future agents should call 
 ## Main API Groups
 
 - `/api/v1/accounts`: Xianyu account lifecycle, cookie import, QR login placeholder, login health check.
+- `/api/v1/merchant`: merchant-ready workflows for store setup, auto-delivery product creation, inventory import, test paid orders, summary, and pending-work queues.
 - `/api/v1/chats`: chat sessions, message history, send text/image, watcher toggles, manual takeover.
 - `/api/v1/products`: templates, publish, down, restore, republish, batch price and stock.
 - `/api/v1/products/remote`: sync adapter-returned remote products into local `products`.

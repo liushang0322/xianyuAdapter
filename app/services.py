@@ -979,6 +979,216 @@ class WarehouseService(BaseService):
         return rows
 
 
+class MerchantService(BaseService):
+    def account_service(self):
+        return AccountService(self.db, self.settings, self.adapter)
+
+    def product_service(self):
+        return ProductService(self.db, self.settings, self.adapter)
+
+    def card_service(self):
+        return CardService(self.db, self.settings, self.adapter)
+
+    def delivery_service(self):
+        return DeliveryService(self.db, self.settings, self.adapter)
+
+    def order_service(self):
+        return OrderService(self.db, self.settings, self.adapter)
+
+    def reply_service(self):
+        return ReplyService(self.db, self.settings, self.adapter)
+
+    def ensure_account(self, payload):
+        accounts = self.account_service().list(status="active")
+        account = accounts[0] if accounts else None
+        if not account:
+            account = self.account_service().create({
+                "name": payload.get("name") or payload.get("nickname") or "main-store",
+                "nickname": payload.get("nickname"),
+                "status": "disabled",
+            })
+        if payload.get("cookie"):
+            account = self.account_service().import_cookie(account["id"], payload["cookie"])
+        if payload.get("enable", True):
+            account = self.account_service().set_status(account["id"], "active")
+        return account
+
+    def setup_defaults(self, payload=None):
+        payload = payload or {}
+        if payload.get("default_reply"):
+            self.reply_service().save_default(payload["default_reply"])
+        reply_rules = []
+        for item in payload.get("reply_rules", []):
+            reply_rules.append(self.reply_service().create_rule(item))
+        jobs = []
+        account_id = payload.get("account_id")
+        if payload.get("create_jobs", True):
+            existing = self.db.fetchall("SELECT * FROM scheduler_jobs WHERE job_type IN ('order_sync','message_poll','product_sync')")
+            existing_types = {row["job_type"] for row in existing}
+            defaults = [
+                ("Order sync", "order_sync", 60),
+                ("Message poll", "message_poll", 30),
+                ("Product sync", "product_sync", 300),
+            ]
+            for name, job_type, interval in defaults:
+                if job_type not in existing_types:
+                    jobs.append(SystemService(self.db, self.settings, self.adapter).create_job({
+                        "name": name,
+                        "job_type": job_type,
+                        "account_id": account_id,
+                        "interval_seconds": interval,
+                    }))
+        return {"reply_rules": reply_rules, "jobs": jobs}
+
+    async def create_auto_delivery_product(self, payload):
+        account_id = payload.get("account_id")
+        if not account_id:
+            account = self.ensure_account({"name": payload.get("account_name", "main-store")})
+            account_id = account["id"]
+        cards = payload.get("cards") or []
+        title = payload["title"]
+        price = payload.get("price", 0)
+        sku_name = payload.get("sku_name", "默认规格")
+        card_kind_name = payload.get("card_kind_name") or title
+        template = self.product_service().create_template({
+            "account_id": account_id,
+            "name": payload.get("template_name") or title,
+            "title": title,
+            "description": payload.get("description", "自动发货商品"),
+            "price": price,
+            "images": payload.get("images", []),
+            "attrs": payload.get("attrs", {}),
+        })
+        product = await self.product_service().publish({"account_id": account_id, "template_id": template["id"]})
+        kind = self.card_service().create_kind({
+            "name": card_kind_name,
+            "description": payload.get("card_kind_description", ""),
+            "low_stock_threshold": payload.get("low_stock_threshold", 5),
+        })
+        imported = {"imported": 0, "skipped": 0}
+        if cards:
+            imported = self.card_service().import_cards({
+                "kind_id": kind["id"],
+                "batch_name": payload.get("batch_name", "初始导入"),
+                "cards": cards,
+            })
+        sku = self.product_service().create_sku({
+            "product_id": product["id"],
+            "name": sku_name,
+            "price": price,
+            "stock": payload.get("stock", len(cards)),
+            "remote_sku_id": payload.get("remote_sku_id"),
+            "card_kind_id": kind["id"],
+        })
+        delivery_type = payload.get("delivery_type", "local_card")
+        template_content = payload.get("delivery_message") or "您好，订单 {order_id} 已自动发货：\n{card_content}"
+        if delivery_type == "one_time_link":
+            template_content = payload.get("delivery_message") or "您好，订单 {order_id} 已自动发货，请打开链接查看：{delivery_link}"
+        delivery_template = self.delivery_service().create_template({"name": "%s发货模板" % title, "content": template_content})
+        rule = self.delivery_service().create_rule({
+            "name": "%s自动发货" % title,
+            "account_id": account_id,
+            "product_id": product["id"],
+            "sku_id": sku["id"],
+            "delivery_type": delivery_type,
+            "card_kind_id": kind["id"],
+            "card_count": payload.get("card_count", 1),
+            "template_id": delivery_template["id"],
+            "link_ttl_seconds": payload.get("link_ttl_seconds"),
+            "link_max_views": payload.get("link_max_views"),
+            "external_api_url": payload.get("external_api_url"),
+            "external_api_payload": payload.get("external_api_payload", {}),
+        })
+        return {
+            "account_id": account_id,
+            "template": template,
+            "product": product,
+            "sku": sku,
+            "card_kind": kind,
+            "card_import": imported,
+            "delivery_template": delivery_template,
+            "delivery_rule": rule,
+            "next_step": "向 /api/v1/merchant/orders/test-paid 提交测试订单，确认自动发货结果。",
+        }
+
+    def import_inventory(self, payload):
+        kind_id = payload.get("kind_id")
+        if not kind_id:
+            kind = self.card_service().create_kind({
+                "name": payload["card_kind_name"],
+                "description": payload.get("description", ""),
+                "low_stock_threshold": payload.get("low_stock_threshold", 5),
+            })
+            kind_id = kind["id"]
+        else:
+            kind = require_row(self.db, "card_kinds", kind_id, "card kind not found")
+        source = None
+        if payload.get("source_name"):
+            source = WarehouseService(self.db, self.settings, self.adapter).create_source({"name": payload["source_name"], "contact": payload.get("source_contact")})
+        imported = self.card_service().import_cards({
+            "kind_id": kind_id,
+            "batch_name": payload.get("batch_name", "商家导入"),
+            "cards": payload.get("cards", []),
+        })
+        if source:
+            WarehouseService(self.db, self.settings, self.adapter).create_record({
+                "source_id": source["id"],
+                "kind_id": kind_id,
+                "batch_id": imported["batch_id"],
+                "record_type": "purchase",
+                "quantity": imported["imported"],
+                "amount": payload.get("amount", 0),
+                "remark": payload.get("remark"),
+            })
+        return {"card_kind": kind, "source": source, "import": imported, "stock": self.card_service().stock(kind_id)}
+
+    def pending_work(self):
+        return {
+            "manual_delivery_tasks": self.db.fetchall("SELECT * FROM delivery_tasks WHERE status='manual_required' ORDER BY id DESC LIMIT 50"),
+            "risky_orders": self.db.fetchall("SELECT * FROM orders WHERE risk_flag=1 ORDER BY id DESC LIMIT 50"),
+            "refunding_orders": self.db.fetchall("SELECT * FROM orders WHERE status='refunding' ORDER BY id DESC LIMIT 50"),
+            "low_stock": StatsService(self.db, self.settings, self.adapter).low_stock(),
+        }
+
+    def operations_summary(self):
+        return {
+            "dashboard": StatsService(self.db, self.settings, self.adapter).dashboard(),
+            "pending": self.pending_work(),
+            "accounts": self.account_service().list(),
+            "products": self.product_service().list_products(),
+            "card_kinds": self.card_service().list_kinds(),
+        }
+
+    def test_paid_order(self, payload):
+        account_id = payload["account_id"]
+        product_id = payload.get("product_id")
+        sku_id = payload.get("sku_id")
+        if not product_id and sku_id:
+            sku = require_row(self.db, "product_skus", sku_id, "sku not found")
+            product_id = sku["product_id"]
+        product = require_row(self.db, "products", product_id, "product not found") if product_id else None
+        order = self.order_service().upsert_order({
+            "account_id": account_id,
+            "remote_order_id": payload.get("remote_order_id") or "TEST-%s" % int(time.time()),
+            "product_id": product_id,
+            "sku_id": sku_id,
+            "buyer_id": payload.get("buyer_id", "test-buyer"),
+            "buyer_name": payload.get("buyer_name", "测试买家"),
+            "title": payload.get("title") or (product and product.get("title")),
+            "amount": payload.get("amount", product.get("price") if product else 0),
+            "status": "paid",
+            "paid_at": now_iso(),
+        })
+        task = self.delivery_service().ensure_task_for_order(order["id"])
+        if task and task["status"] in ("pending", "retrying"):
+            task = self.delivery_service().process_task(task["id"])
+        messages = []
+        sessions = self.db.fetchall("SELECT * FROM chat_sessions WHERE account_id=? ORDER BY id DESC LIMIT 5", [account_id])
+        if sessions:
+            messages = self.db.fetchall("SELECT * FROM messages WHERE session_id=? ORDER BY id ASC", [sessions[0]["id"]])
+        return {"order": order, "delivery_task": task, "messages": messages}
+
+
 class StatsService(BaseService):
     def dashboard(self):
         def scalar(sql, params=None):

@@ -10,6 +10,7 @@ Local, API-first Xianyu automation backend for card-key delivery, listing manage
 - Remote product sync that upserts sidecar-returned Xianyu products into local inventory.
 - SKU creation and SKU-to-card-kind binding.
 - Card kinds, batches, deduplicated import, masked display, stock stats, transactional allocation, delivery records.
+- Merchant workflows for one-call store setup, auto-delivery product setup, inventory import, test paid orders, and pending-work queues.
 - Delivery templates, rule matching, task status machine, idempotent order delivery, retry, manual completion.
 - Order sync/import, paid-order auto delivery, risk/ignore controls.
 - Refund records that route non-delivered orders to manual handling.
@@ -44,6 +45,65 @@ Open:
 - `http://127.0.0.1:8090/`
 - `http://127.0.0.1:8090/health`
 - `http://127.0.0.1:8090/docs`
+
+## Merchant Workflow
+
+Use `/docs` to call these high-level merchant APIs first. They combine the lower-level account, product, card, delivery, order, and reply APIs into practical business actions.
+
+1. Set up your store account:
+
+```json
+POST /api/v1/merchant/account/setup
+{
+  "name": "main-store",
+  "cookie": "your-xianyu-cookie"
+}
+```
+
+2. Create an auto-delivery product in one call:
+
+```json
+POST /api/v1/merchant/products/auto-delivery
+{
+  "account_id": 1,
+  "title": "Video VIP Monthly Card",
+  "price": 19.9,
+  "sku_name": "Monthly",
+  "cards": ["CARD-A", "CARD-B"],
+  "delivery_message": "Order {order_id} card: {card_1}"
+}
+```
+
+This creates the product template, publishes the product through the adapter, creates SKU, card kind, card batch, imports cards, creates the delivery template, and binds the delivery rule.
+
+3. Test the delivery workflow without a real buyer:
+
+```json
+POST /api/v1/merchant/orders/test-paid
+{
+  "account_id": 1,
+  "product_id": 1,
+  "sku_id": 1,
+  "remote_order_id": "TEST-001"
+}
+```
+
+4. Import more inventory later:
+
+```json
+POST /api/v1/merchant/inventory/import
+{
+  "kind_id": 1,
+  "source_name": "Supplier A",
+  "cards": ["CARD-C", "CARD-D"],
+  "amount": 20
+}
+```
+
+5. Check daily work queues:
+
+- `GET /api/v1/merchant/summary`
+- `GET /api/v1/merchant/pending`
 
 ## Production Options
 
